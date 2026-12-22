@@ -176,6 +176,29 @@ fn stalled_payload_reservations_are_bounded() {
     ) {
         return;
     }
+    // The process-wide allocator also sees libtest's main thread. A fresh
+    // batch per sample gives the same reservation cost without that noise.
+    let bytes = (0..5).map(|_| pending_payload_bytes()).min().unwrap();
+    eprintln!("128 pending payload reservations: {bytes} bytes");
+    assert!(bytes <= 512 * 1024, "pending payload allocations: {bytes}");
+
+    let empty_wire = [packet_prefix(0).as_slice(), b"next"].concat();
+    let mut empty = empty_wire.as_slice();
+    let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+    let outcome = futures_util::FutureExt::now_or_never(read_uni_packet(&mut empty))
+        .unwrap()
+        .unwrap();
+    let bytes = region.change().bytes_allocated;
+    assert_eq!((outcome.session_id, outcome.packet_id), (1, 19));
+    assert_eq!(
+        outcome.addr,
+        TuicAddr::new("127.0.0.1:1234".parse().unwrap(), None).unwrap()
+    );
+    assert!(outcome.data.is_empty());
+    assert_eq!((bytes, empty), (0, &b"next"[..]));
+}
+
+fn pending_payload_bytes() -> usize {
     let prefix = packet_prefix(u16::MAX);
     let (mut streams, _peers): (Vec<_>, Vec<_>) = (0..128)
         .map(|_| {
@@ -193,25 +216,9 @@ fn stalled_payload_reservations_are_bounded() {
         assert!(read.as_mut().poll(&mut cx).is_pending());
     }
     let bytes = region.change().bytes_allocated;
-    eprintln!("128 pending payload reservations: {bytes} bytes");
-    assert!(bytes <= 512 * 1024, "pending payload allocations: {bytes}");
     drop(reads);
     assert!(streams.iter().all(|s| s.get_ref().0.is_empty()));
-
-    let empty_wire = [packet_prefix(0).as_slice(), b"next"].concat();
-    let mut empty = empty_wire.as_slice();
-    let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
-    let outcome = futures_util::FutureExt::now_or_never(read_uni_packet(&mut empty))
-        .unwrap()
-        .unwrap();
-    let bytes = region.change().bytes_allocated;
-    assert_eq!((outcome.session_id, outcome.packet_id), (1, 19));
-    assert_eq!(
-        outcome.addr,
-        TuicAddr::new("127.0.0.1:1234".parse().unwrap(), None).unwrap()
-    );
-    assert!(outcome.data.is_empty());
-    assert_eq!((bytes, empty), (0, &b"next"[..]));
+    bytes
 }
 
 #[tokio::test]
