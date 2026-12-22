@@ -261,6 +261,10 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn quic_stall_episode(&self) -> Option<u64> {
         self.quic_path().and_then(|path| path.0.stall_episode())
     }
+    /// A local size refusal leaves the carrier ready for the next datagram.
+    fn size_rejection_is_packet_local(&self) -> bool {
+        false
+    }
     /// Whether a driver send deadline is packet-local congestion rather than
     /// evidence that the tunnel died. Stream-framed transports keep the safe
     /// default of `false`; atomic datagram/QUIC waits opt in.

@@ -1,6 +1,28 @@
 //! An SS exit sends one sealed datagram to its server through the entry's UDP association.
 use super::*;
-use crate::proxy::{PacketRejection, SourceSendReadiness};
+use crate::proxy::{
+    HopIoFailure, PacketRejection, PreparedUdpTransport, RegisteredProtocol, SourceSendReadiness,
+};
+use crate::runtime::NodeRuntime;
+use std::time::Duration;
+
+// Native sends can be polled from scratch until the socket accepts a datagram.
+// XUDP must retain its pending writer command across polls.
+pub(super) enum Entry {
+    Native(Arc<dyn PacketTransport>),
+    #[cfg(feature = "rprx")]
+    Xudp(Arc<crate::proxy::vless::cool::VlessXudpTransport>),
+}
+
+impl Entry {
+    fn transport(&self) -> &dyn PacketTransport {
+        match self {
+            Self::Native(io) => io.as_ref(),
+            #[cfg(feature = "rprx")]
+            Self::Xudp(io) => io.as_ref(),
+        }
+    }
+}
 
 pub(in crate::proxy) struct SsExit {
     crypto: SsUdpCrypto,
@@ -31,19 +53,47 @@ impl SsExit {
         })
     }
 
-    pub(in crate::proxy) fn attach(
+    pub(in crate::proxy) async fn prepare(
         self,
-        carrier: Arc<dyn PacketTransport>,
-    ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
-        anyhow::ensure!(
-            carrier.multi_target().is_some(),
-            "SS UDP entry lacks addressed sends"
-        );
-        Ok(Arc::new(Chained {
+        handler: &RegisteredProtocol,
+        entry: &Arc<NodeRuntime>,
+        timeout: Duration,
+    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
+        let name = self.name.as_deref();
+        match handler {
+            RegisteredProtocol::Socks5 | RegisteredProtocol::Shadowsocks => {
+                let io = handler
+                    .dial_udp_transport_runtime(entry.clone(), self.peer, name, timeout)
+                    .await?;
+                anyhow::ensure!(
+                    io.multi_target()
+                        .is_some_and(|t| t.atomic_datagrams().is_some()),
+                    "SS UDP entry lacks atomic addressed sends"
+                );
+                Ok(PreparedUdpTransport::ready(self.attach(Entry::Native(io))))
+            }
+            #[cfg(feature = "rprx")]
+            RegisteredProtocol::VLess(handler) => {
+                let (stream, preparation) =
+                    handler.prepare_retained_mux_carrier(entry, timeout).await?;
+                let io =
+                    crate::proxy::vless::cool::connect_single_xudp(stream, self.peer, name, [0; 8])
+                        .await?;
+                Ok(PreparedUdpTransport::new(async move {
+                    preparation.commit()?;
+                    Ok(self.attach(Entry::Xudp(io)))
+                }))
+            }
+            _ => Err(PacketRejection::Policy.into()),
+        }
+    }
+
+    pub(super) fn attach(self, carrier: Entry) -> Arc<dyn MultiTargetTransport> {
+        Arc::new(Chained {
             exit: self,
             carrier,
             scratch: Default::default(),
-        }))
+        })
     }
 
     fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Vec<u8>> {
@@ -86,7 +136,7 @@ impl SsExit {
 
 struct Chained {
     exit: SsExit,
-    carrier: Arc<dyn PacketTransport>,
+    carrier: Entry,
     scratch: tokio::sync::Mutex<Option<Box<[u8]>>>,
 }
 
@@ -100,7 +150,10 @@ impl fmt::Debug for Chained {
 
 impl Chained {
     fn entry(&self) -> &dyn MultiTargetTransport {
-        self.carrier.multi_target().expect("addressed SS carrier")
+        self.carrier
+            .transport()
+            .multi_target()
+            .expect("addressed SS carrier")
     }
 }
 
@@ -115,32 +168,57 @@ impl PacketTransport for Chained {
         true
     }
     fn max_payload_size(&self) -> u16 {
-        (self.carrier.max_payload_size() as usize)
+        (self.carrier.transport().max_payload_size() as usize)
             .saturating_sub(self.exit.crypto.overhead() + self.exit.socks.len()) as u16
     }
+    fn size_rejection_is_packet_local(&self) -> bool {
+        true
+    }
     fn send_timeout_is_congestion(&self) -> bool {
-        self.carrier.send_timeout_is_congestion()
+        self.carrier.transport().send_timeout_is_congestion()
     }
     fn receive_backlog(&self) -> bool {
-        self.carrier.receive_backlog()
+        self.carrier.transport().receive_backlog()
     }
 
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
-        SendUdpFuture::stateful(async move {
-            if let Some(reason) = send.refusal(true) {
-                return Err(reason.into());
+        if let Some(reason) = send.refusal(true) {
+            return SendUdpFuture::Rejected(reason);
+        }
+        let wire = match self
+            .exit
+            .seal(send, self.carrier.transport().max_payload_size() as usize)
+        {
+            Ok(wire) => wire,
+            Err(error) => return SendUdpFuture::stateful(std::future::ready(Err(error))),
+        };
+        match &self.carrier {
+            Entry::Native(io) => SendUdpFuture::stateful(std::future::poll_fn(move |cx| {
+                std::pin::pin!(io.start_send(PacketSend {
+                    destination: Some((self.exit.peer, self.exit.name.as_deref())),
+                    data: &wire,
+                    ..send
+                }))
+                .poll(cx)
+                .map_err(|e| HopIoFailure::io(0, e, true))
+            })),
+            #[cfg(feature = "rprx")]
+            Entry::Xudp(io) => {
+                let current = send.current.unwrap_or(&|| true);
+                let admitted = send.admitted;
+                SendUdpFuture::stateful(async move {
+                    io.send_to_checked(
+                        self.exit.peer,
+                        self.exit.name.as_deref(),
+                        &wire,
+                        admitted,
+                        current,
+                    )
+                    .await
+                    .map_err(|e| HopIoFailure::io(0, e, true))
+                })
             }
-            let wire = self
-                .exit
-                .seal(send, self.carrier.max_payload_size() as usize)?;
-            // The entry owns admission and the pending write, including cancellation after handoff.
-            Box::pin(self.carrier.start_send(PacketSend {
-                destination: Some((self.exit.peer, self.exit.name.as_deref())),
-                data: &wire,
-                ..send
-            }))
-            .await
-        })
+        }
     }
 
     fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
@@ -159,7 +237,13 @@ impl PacketTransport for Chained {
                 (out, None)
             };
             loop {
-                let (n, from) = Box::pin(self.carrier.recv_packet(wire)).await?;
+                // The full-size native read and XUDP queue poll leave no partial
+                // datagram in the receive future on Pending.
+                let (n, from) = std::future::poll_fn(|cx| {
+                    std::pin::pin!(self.carrier.transport().recv_packet(wire)).poll(cx)
+                })
+                .await
+                .map_err(|e| HopIoFailure::io(0, e, true))?;
                 let Some((range, peer)) = self.exit.open(from, &mut wire[..n]) else {
                     continue;
                 };

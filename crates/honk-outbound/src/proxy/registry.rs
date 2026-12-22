@@ -485,6 +485,31 @@ impl ProxyRegistry {
         target_domain: Option<&str>,
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+        let prepared = self
+            .prepare_udp_route(
+                generation.clone(),
+                route,
+                target,
+                target_domain,
+                connect_timeout,
+            )
+            .await?;
+        let transport = prepared.commit().await?;
+        if generation.is_shutdown() {
+            anyhow::bail!("outbound runtime generation shut down during dial");
+        }
+        Ok(transport)
+    }
+
+    /// Defer publication of a physical carrier until this route wins selection.
+    pub async fn prepare_udp_route(
+        &self,
+        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+        route: &honk_config::route::Route,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+    ) -> anyhow::Result<PreparedUdpTransport> {
         if generation.is_shutdown() {
             anyhow::bail!("outbound runtime generation is shut down");
         }
@@ -494,8 +519,12 @@ impl ProxyRegistry {
         let runtime = generation
             .route_runtime(route)
             .ok_or_else(|| anyhow::anyhow!("route is not in runtime generation"))?;
-        let dial =
-            std::pin::pin!(chain.dial_route_udp(&runtime, target, target_domain, connect_timeout));
+        let dial = std::pin::pin!(chain.prepare_route_udp(
+            &runtime,
+            target,
+            target_domain,
+            connect_timeout
+        ));
         let result = generation
             .scope_dials(crate::runtime::scope_owner(None, dial))
             .await?;

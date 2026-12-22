@@ -559,35 +559,25 @@ impl ChainHandler {
     }
 
     /// UDP through a route's exit over its generation's hop runtimes.
-    pub(super) async fn dial_route_udp(
-        &self,
-        route: &RouteRuntime,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        self.dial_udp_via(route, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_udp_via(
+    pub(super) async fn prepare_route_udp(
         &self,
         path: &RouteRuntime,
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+    ) -> anyhow::Result<PreparedUdpTransport> {
         let hops = path.hops();
         let (exit, packet) = self.udp_packet_exit(hops, path.udp_capable())?;
         if !crate::descriptor::udp_target_allowed(exit, target.port()) {
             return Err(PacketRejection::Policy.into());
         }
         if exit.protocol() == NodeProtocol::SS {
-            return Ok(self
-                .prepare_ss_exit(hops, target, target_domain, connect_timeout, false)
-                .await?
-                .commit()
-                .await?);
+            let prepared = self
+                .prepare_ss_exit(hops, target, target_domain, connect_timeout)
+                .await?;
+            return Ok(PreparedUdpTransport::new(async move {
+                Ok(prepared.commit().await? as Arc<dyn PacketTransport>)
+            }));
         }
         self.dial_chain(
             path,
@@ -611,6 +601,7 @@ impl ChainHandler {
             },
         )
         .await
+        .map(PreparedUdpTransport::ready)
     }
 
     pub(super) fn udp_terminal<'a>(
@@ -757,28 +748,17 @@ impl ChainHandler {
         target: SocketAddr,
         domain: Option<&str>,
         timeout: Duration,
-        speculative: bool,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let handler = self.ss_entry(hops)?;
         let entry = &hops[0];
         let exit = &hops[1].node;
         let (peer, name) = PacketPrefix::peer(exit.host(), exit.port, entry.node.protocol())?;
         let codec = super::shadowsocks::SsExit::new(exit, peer, name, target, domain)?;
-        let dial = async {
-            if speculative {
-                handler
-                    .dial_udp_transport_speculative_runtime(entry.clone(), peer, name, timeout)
-                    .await
-            } else {
-                handler
-                    .dial_udp_transport_runtime(entry.clone(), peer, name, timeout)
-                    .await
-                    .map(PreparedUdpTransport::ready)
-            }
-        };
+        // Keep the retained VLESS handshake out of each enclosing task scope.
+        let dial = Box::pin(codec.prepare(handler, entry, timeout));
         let scope = crate::runtime::capture_dial_scope().physical_setup();
         let setup = scope.scope(hop_scope(entry, without_target_milestones(dial)));
-        let prepared = tokio::time::timeout(timeout * 3, setup)
+        tokio::time::timeout(timeout * 3, setup)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy chain setup timeout"))?
             .map_err(|e| {
@@ -788,10 +768,7 @@ impl ChainHandler {
                     0,
                     IntermediateTargetFailure::dial(1, e),
                 )
-            })?;
-        Ok(PreparedUdpTransport::new(async move {
-            codec.attach(prepared.commit().await?)
-        }))
+            })
     }
 
     /// One deadline covers the whole chain, the caller's per-candidate bound;
@@ -874,14 +851,17 @@ impl PacketOutbound for ChainHandler {
         target_domain: Option<&str>,
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        self.dial_udp_via(
+        self.prepare_route_udp(
             runtime.chain_path()?,
             target,
             target_domain,
             connect_timeout,
         )
+        .await?
+        .commit()
         .await
     }
+
     async fn dial_udp_transport_speculative_runtime(
         &self,
         runtime: Arc<NodeRuntime>,
@@ -889,19 +869,8 @@ impl PacketOutbound for ChainHandler {
         domain: Option<&str>,
         timeout: Duration,
     ) -> anyhow::Result<PreparedUdpTransport> {
-        let hops = runtime.chain_hops();
-        let (exit, _) = self.udp_packet_exit(hops, runtime.udp_capable)?;
-        if exit.protocol() == NodeProtocol::SS {
-            let prepared = self
-                .prepare_ss_exit(hops, target, domain, timeout, true)
-                .await?;
-            return Ok(PreparedUdpTransport::new(async move {
-                Ok(prepared.commit().await? as Arc<dyn PacketTransport>)
-            }));
-        }
-        self.dial_udp_transport_runtime(runtime, target, domain, timeout)
+        self.prepare_route_udp(runtime.chain_path()?, target, domain, timeout)
             .await
-            .map(PreparedUdpTransport::ready)
     }
 }
 
@@ -915,7 +884,7 @@ impl SharedSourceOutbound for ChainHandler {
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
-        speculative: bool,
+        _speculative: bool,
         _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let hops = runtime.chain_hops();
@@ -925,7 +894,7 @@ impl SharedSourceOutbound for ChainHandler {
         }
         if exit.protocol() == NodeProtocol::SS {
             return self
-                .prepare_ss_exit(hops, target, target_domain, connect_timeout, speculative)
+                .prepare_ss_exit(hops, target, target_domain, connect_timeout)
                 .await;
         }
         let shared = terminal

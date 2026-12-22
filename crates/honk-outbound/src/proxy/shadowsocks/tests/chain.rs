@@ -138,6 +138,7 @@ async fn chained_ss_udp_authenticates_replies_and_keeps_one_source() {
     assert_eq!(io_packet_rejection(&err), Some(PacketRejection::Cancelled));
     assert!(!admitted.load(Ordering::Acquire));
     assert!(transport.atomic_datagrams().is_none());
+    assert!(transport.size_rejection_is_packet_local());
     let oversize = vec![0; transport.max_payload_size() as usize + 1];
     let err = transport.send_packet(&oversize).await.unwrap_err();
     assert_eq!(
@@ -171,6 +172,7 @@ async fn chained_ss_udp_authenticates_replies_and_keeps_one_source() {
         let spoof = inner.seal(packet.session_id, 42, id, &wire_addr(target), b"wrong peer");
         for (source, frame) in [
             (wrong, spoof.as_slice()),
+            ("192.0.2.1:9001".parse().unwrap(), spoof.as_slice()),
             (relay, &b"bad"[..]),
             (relay, &reply),
         ] {
@@ -233,5 +235,71 @@ fn chained_ss_udp_vision_group_and_configured_chain_agree() {
             let route = plan.entries[0].route.as_ref().unwrap();
             assert!(generation.route_runtime(route).unwrap().udp_capable());
         }
+    }
+}
+
+#[cfg(feature = "rprx")]
+#[tokio::test]
+async fn chained_ss_udp_keeps_size_refusals_local_and_charges_xudp_faults_to_the_entry() {
+    use crate::proxy::{DialFailureScope, dial_failure_scope, vless::cool};
+    use tokio::io::AsyncWriteExt;
+    let (client, mut wire) = tokio::io::duplex(16384);
+    let peer = "192.0.2.1:9000".parse().unwrap();
+    let target = "192.0.2.2:80".parse().unwrap();
+    let io = cool::connect_single_xudp(Box::new(client), peer, None, [0; 8])
+        .await
+        .unwrap();
+    let transport = SsExit::new(&exit_node("192.0.2.1", 9000), peer, None, target, None)
+        .unwrap()
+        .attach(super::super::chain::Entry::Xudp(io));
+    let limit = transport.max_payload_size() as usize;
+    assert_eq!(limit, cool::MAX_SINGLE_XUDP_PACKET_SIZE - 50);
+    let admitted = AtomicBool::new(false);
+    let oversize = vec![0; limit + 1];
+    let err = transport
+        .send_to_checked(target, None, &oversize, Some(&admitted), &|| true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        io_packet_rejection(&err),
+        Some(PacketRejection::InvalidSize)
+    );
+    assert_eq!(dial_failure_scope(&err), DialFailureScope::LocalRejection);
+    assert!(!admitted.load(Ordering::Acquire));
+    transport
+        .send_to_checked(target, None, &oversize[..limit], Some(&admitted), &|| true)
+        .await
+        .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
+    // Mux.Cool END | ERROR for the single XUDP stream (id 0).
+    wire.write_all(&[0, 4, 0, 0, 3, 2]).await.unwrap();
+    let err = tokio::time::timeout(STEP, transport.recv_packet(&mut [0; 128]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(dial_failure_scope(&err), DialFailureScope::Hop(0));
+    let err = transport.send_packet(b"late").await.unwrap_err();
+    assert_eq!(dial_failure_scope(&err), DialFailureScope::Hop(0));
+}
+
+#[test]
+fn chained_ss_udp_requires_stock_handlers_for_both_hops() {
+    use crate::proxy::{ProtocolEntry, RegisteredProtocol, socks5::Socks5Handler};
+    use honk_config::types::NodeProtocol;
+    for protocol in [NodeProtocol::Socks5, NodeProtocol::SS] {
+        let mut registry = ProxyRegistry::new();
+        registry.register(
+            ProtocolEntry::new(protocol, Arc::new(Socks5Handler))
+                .with_packet(Arc::new(Socks5Handler)),
+        );
+        RegisteredProtocol::install_stock(&mut registry);
+        registry.register_chain();
+        let entry = Node::from_share_link("socks5://127.0.0.1:1080#entry").unwrap();
+        let exit = exit_node("192.0.2.1", 9000);
+        let via = Node::chain_from_nodes("via", &[&entry, &exit]).unwrap();
+        let generation = OutboundRuntimeRegistry::build(&[via.clone(), entry, exit]).unwrap();
+        assert!(generation.udp_capable(&via));
+        assert!(!registry.has_shared_source_for(&generation.get(&via.id).unwrap()));
+        assert!(registry.udp_probe_target(&generation, &via).is_err());
     }
 }
