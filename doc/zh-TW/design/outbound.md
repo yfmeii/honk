@@ -162,7 +162,7 @@ capability 拒絕，呼叫方可以繼續回退到設定中的冷候選。顯式
 | `anytls` | AnyTLS 邏輯 stream | UoT v2 邏輯 stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每個用戶端來源一條長度分幀 QUIC bi stream，承載所有目的地 |
-| `chain` | 各跳使用前綴提供的串流或資料報，見[鏈式節點](#鏈式節點) | UDP 出口支援 Trojan、VMess UoT v2、原生 VLESS 及 QUIC；設定鏈的 Trojan 或 VMess UoT v2 出口也支援共用來源 |
+| `chain` | 各跳使用前綴提供的串流或資料報，見[鏈式節點](#鏈式節點) | UDP 出口支援 Shadowsocks（雙跳）、Trojan、VMess UoT v2、原生 VLESS 及 QUIC。設定鏈的 Shadowsocks、Trojan 和 VMess UoT v2 出口支援共用來源 |
 
 Shadowsocks 的傳統 AEAD 和 2022 版本用一個 `MultiTargetTransport` 承載同一用戶端
 source 的所有目的地。它只有一個連到伺服器的帶 mark socket 和一份加密狀態。2022
@@ -1006,6 +1006,8 @@ runtime 准入會驗證這些繫結。`build_reusing_with_admission` 先建置�
 出口之前的某一跳拒絕連線至下一跳時，失敗歸於鏈式節點。即使拒絕延遲到後續的讀取、寫入、送出緩衝資料或關閉串流時才回傳，也會保留出錯的跳、原始 I/O 錯誤及同一次共用失敗的識別碼。出口對實際目的地的拒絕仍是目標失敗。本機策略拒絕、容量不足和取消保留各自的分類。
 
 只有經隧道撥號的一跳回傳 `RealityMaskCertificate` 才會觸發整條鏈重撥。從入口重試一次，關閉 hybrid key share。失敗的嘗試會交還載體和它持有的實體撥號額度，下次嘗試獨立取得和持有額度，並沿用原始撥號的准入範圍、固定位址、開始時間、進度和絕對期限。入口本身的 REALITY 重試仍由它的 `dial_runtime` 處理。
+
+雙跳 Shadowsocks UDP 出口將送往最終目標的資料報封裝後，透過 SOCKS5、Shadowsocks 或 VLESS 獨立 XUDP 工作階段送到 Shadowsocks 伺服器。入口的連接埠原則套用於伺服器連接埠。伺服器使用 IP 或固定位址時，回覆的位址和連接埠都必須相符。由入口解析網域名稱時，回覆的連接埠必須相符。出口先驗證內層回覆，再傳回其來源。設定鏈可在同一用戶端來源內共用關聯，群組出口路由依流建立關聯。
 
 UDP 出口可在串流上使用 Trojan、VMess UoT v2 或原生 VLESS 封裝，也可在前綴 QUIC 連線上建立協定本身的 UDP 關聯。純串流鏈保留對入口的原有限制。設定鏈的 Trojan 或 VMess UoT v2 出口可共用來源關聯；群組出口多跳路由依流建立傳輸，單跳折疊沿用節點本身的規則。
 

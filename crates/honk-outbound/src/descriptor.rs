@@ -234,8 +234,7 @@ static DESCRIPTORS: [ProtocolDescriptor; PROTOCOL_COUNT] = [
 ];
 
 /// How a node's UDP leaves: over its own protocol, or tunneled by `exit`,
-/// the last hop of a configured chain or a multi-hop route, over the stream
-/// the hops before it opened.
+/// the last hop of a configured chain or a multi-hop route.
 #[derive(Clone, Copy, Debug)]
 pub enum UdpPath<'a> {
     Own(&'a Node),
@@ -249,7 +248,8 @@ pub fn carries_udp(path: UdpPath<'_>) -> bool {
     match path {
         UdpPath::Own(node) => (descriptor(node.protocol()).supports_udp)(node),
         UdpPath::Tunneled { exit } => {
-            (exit.datagram_ingress() && exit.accepts_chain_ingress()
+            (exit.protocol() == NodeProtocol::SS
+                || exit.datagram_ingress() && exit.accepts_chain_ingress()
                 || exit.supports_tunneled_udp())
                 && (descriptor(exit.protocol()).supports_udp)(exit)
         }
@@ -288,6 +288,13 @@ pub(crate) fn tunneled_hops_carry_udp<'hops, 'node, T>(
         }
         packet_chain |= node.datagram_ingress();
         prior = node;
+    }
+    if prior.protocol() == NodeProtocol::SS {
+        // The entry must carry a datagram addressed to the SS server itself.
+        return hops.len() == 2
+            && carries_udp(UdpPath::Own(entry))
+            && (matches!(entry.protocol(), NodeProtocol::SS | NodeProtocol::Socks5)
+                || entry.vless().and_then(|v| v.udp_path(prior.port)) == Some(VlessUdpPath::Xudp));
     }
     hops.len() >= 2
         && (packet_chain || entry.supports_tunneled_dial())

@@ -175,7 +175,7 @@ is not interchangeable with missing UDP support.
 | `tuic` | TUIC v5 QUIC stream | QUIC datagrams or uni-stream fallback |
 | `juicity` | Juicity QUIC stream | One length-framed QUIC bi stream per client source, carrying every destination |
 | `wireguard` | Inner TCP flow in a userspace WireGuard tunnel | One inner UDP socket per client source, addressing every allowed destination |
-| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through a Trojan, VMess UoT v2, native VLESS or QUIC exit; a configured Trojan or VMess UoT v2 exit also supports shared sources |
+| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through Shadowsocks (two hops), Trojan, VMess UoT v2, native VLESS or QUIC. Configured Shadowsocks, Trojan and VMess UoT v2 exits support shared sources |
 
 Shadowsocks (legacy AEAD and 2022) serves every destination of a client source
 from one `MultiTargetTransport`: one marked socket connected to the server and
@@ -1284,6 +1284,8 @@ retained dial credits. The retry owns fresh credits and shares the same
 admission limits, pinned entry address, logical dial start and progress, and
 absolute deadline. A REALITY entry performs its ordinary retry inside
 `dial_runtime`.
+
+A two-hop Shadowsocks UDP exit seals each packet for the final destination and sends it to the Shadowsocks server through SOCKS5, Shadowsocks or single-session VLESS XUDP. The entry policy applies to the server port. A numeric or pinned server requires a matching reply address and port. For a name resolved by the entry, the port must match. The exit authenticates the inner reply before reporting its source. Configured chains can share this association within a client source. Group routes open one association per flow.
 
 For UDP, a stream exit frames packets over the last stream; a QUIC exit opens its protocol's UDP association on the captured prefix connection.
 The framing handler checks the requested UDP port and uses its existing reply

@@ -1,7 +1,6 @@
 //! Shared-source UDP against REAL sing-box inbounds (Shadowsocks legacy and
 //! 2022, Trojan, SOCKS5, AnyTLS, VLESS UoT v2 and H2MUX, VMess UoT v2, and
-//! Trojan and VMess through a
-//! chain fronted by the SOCKS5 inbound), through the public
+//! chains with SOCKS5, SS and VLESS Vision entries), through the public
 //! `ProxyRegistry::prepare_shared_source` entry. Needs only `sing-box` (`HONK_SING_BOX_BIN`
 //! or PATH); every listener and peer is loopback.
 //!
@@ -196,6 +195,22 @@ fn protos(cert: &str, key: &str) -> Vec<Proto> {
     #[cfg(feature = "rprx")]
     {
         use honk_config::node::{VlessMultiplex, VlessUdpEncoding};
+        let port = free_port();
+        let mut vision = Node::from_share_link(&format!(
+            "vless://{UUID}@127.0.0.1:{port}?security=tls&flow=xtls-rprx-vision&udp=1#vision"
+        ))
+        .unwrap();
+        vision.vless_mut().unwrap().tls = tls_options();
+        vision.id = vision.derive_id();
+        out.push(Proto {
+            name: "vision",
+            inbound: listen(
+                "vless",
+                port,
+                &format!(r#""users": [{{ "uuid": "{UUID}", "flow": "xtls-rprx-vision" }}], {tls}"#),
+            ),
+            node: vision,
+        });
         let port = free_port();
         out.push(Proto {
             name: "vmess-uot-v2",
@@ -510,6 +525,7 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
 
     let mut cases: Vec<(&str, Vec<Node>)> = protos
         .iter()
+        .filter(|proto| proto.name != "vision")
         .map(|proto| (proto.name, vec![proto.node.clone()]))
         .collect();
     let hop = |name: &str| {
@@ -528,6 +544,59 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
         let (front, exit) = (hop("socks5"), hop("vmess-uot-v2"));
         let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
         cases.push(("vmess-uot-v2 via socks5 chain", vec![via, front, exit]));
+    }
+
+    for (label, entry, exit) in [
+        ("SS via SOCKS5", "socks5", "ss-aes-128-gcm"),
+        (
+            "SS2022 via SS",
+            "ss-aes-128-gcm",
+            "ss2022-blake3-aes-128-gcm",
+        ),
+        #[cfg(feature = "rprx")]
+        ("SS2022 via Vision", "vision", "ss2022-blake3-aes-128-gcm"),
+    ] {
+        let (front, exit) = (hop(entry), hop(exit));
+        let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
+        cases.push((label, vec![via, front, exit]));
+    }
+    #[cfg(feature = "rprx")]
+    {
+        use honk_config::group::Group;
+        use honk_outbound::alive::{IpVersion, ProbeDomain};
+        use honk_outbound::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
+        let nodes = [hop("vision"), hop("ss2022-blake3-aes-128-gcm")];
+        let group = Group {
+            name: "route".into(),
+            nodes: vec![nodes[0].id],
+            exit: Some(nodes[1].name.clone()),
+            ..Default::default()
+        };
+        let manager = GroupManager::new(&[group], &nodes);
+        let ctx = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Udp,
+            ProbeDomain::DataUdp,
+            IpVersion::V4,
+        );
+        let plan = manager.selection_plan_for_target("route", &ctx);
+        let route = plan.entries[0].route.as_deref().unwrap();
+        assert_eq!(route.hops(), [nodes[0].id, nodes[1].id]);
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
+        let packet = ProxyRegistry::default_resolver()
+            .unwrap()
+            .dial_udp_route(generation.clone(), route, a, None, SETUP_TIMEOUT)
+            .await
+            .unwrap();
+        let data = b"group exit";
+        packet.send_packet_checked(data, &|| true).await.unwrap();
+        let mut buf = [0; 128];
+        let (len, from) = tokio::time::timeout(REPLY_TIMEOUT, packet.recv_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((&buf[..len], from), (&data[..], a));
+        drop(packet);
+        generation.shutdown().await;
     }
 
     let mut matrix = Vec::new();

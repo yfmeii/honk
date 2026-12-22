@@ -1,0 +1,237 @@
+use super::peer::{METHODS_2022, Peer2022};
+use super::*;
+use crate::proxy::{PacketRejection, ProxyRegistry, SharedSourceContext, io_packet_rejection};
+use crate::runtime::OutboundRuntimeRegistry;
+
+fn exit_node(host: &str, port: u16) -> Node {
+    let (method, key) = METHODS_2022[0];
+    let mut node = legacy_node(([192, 0, 2, 1], port).into(), method);
+    node.name = "exit".into();
+    node.host = host.into();
+    node.address = format!("{host}:{port}");
+    let honk_config::node::OutboundConfig::Shadowsocks(cfg) = &mut node.outbound else {
+        unreachable!()
+    };
+    cfg.password = Some(key.into());
+    node.id = node.derive_id();
+    node
+}
+
+async fn entry() -> (tokio::net::UdpSocket, Node) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut entry = legacy_node(addr, LEGACY_METHODS[0]);
+    entry.host = addr.ip().to_string();
+    entry.address = addr.to_string();
+    entry.id = entry.derive_id();
+    (socket, entry)
+}
+
+#[tokio::test]
+async fn chained_ss_udp_leaves_the_exit_name_with_the_entry() {
+    let (socket, entry) = entry().await;
+    let exit = exit_node("ss.invalid", 8080);
+    let via = Node::chain_from_nodes("via", &[&entry, &exit]).unwrap();
+    let generation = Arc::new(OutboundRuntimeRegistry::build(&[via.clone(), entry, exit]).unwrap());
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let target = "192.0.2.1:80".parse().unwrap();
+    let outer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
+    let inner = Peer2022::new(METHODS_2022[0].0);
+    let mut sessions = Vec::new();
+    let mut buf = vec![0; 65536];
+    for _ in 0..2 {
+        let prepared = registry
+            .dial_udp_transport_speculative(
+                generation.clone(),
+                via.id,
+                target,
+                Some("app.invalid"),
+                STEP,
+            )
+            .await
+            .unwrap();
+        let transport = prepared.commit().await.unwrap();
+        transport
+            .send_packet_checked(b"hello", &|| true)
+            .await
+            .unwrap();
+        let (n, client) = tokio::time::timeout(STEP, socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = outer.open(&buf[..n]);
+        let packet = inner.open(
+            raw.strip_prefix(wire_domain("ss.invalid", 8080).as_slice())
+                .unwrap(),
+        );
+        assert_eq!(
+            packet.rest,
+            [wire_domain("app.invalid", 80).as_slice(), b"hello"].concat()
+        );
+        sessions.push(packet.session_id);
+        let response = inner.seal(
+            packet.session_id,
+            1,
+            0,
+            &wire_domain("APP.invalid", 80),
+            b"reply",
+        );
+        socket
+            .send_to(
+                &outer.seal(&[wire_addr("192.0.2.88:8080".parse().unwrap()), response].concat()),
+                client,
+            )
+            .await
+            .unwrap();
+        let mut slots = [crate::proxy::DatagramSlot::new(256)];
+        assert_eq!(
+            tokio::time::timeout(STEP, transport.recv_packets(&mut slots))
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            slots[0].take_packet().unwrap(),
+            Some((&b"reply"[..], target))
+        );
+    }
+    assert_ne!(sessions[0], sessions[1]);
+}
+
+#[tokio::test]
+async fn chained_ss_udp_authenticates_replies_and_keeps_one_source() {
+    let (socket, entry) = entry().await;
+    let relay: SocketAddr = "192.0.2.1:9000".parse().unwrap();
+    let exit = exit_node("192.0.2.1", relay.port());
+    let via = Node::chain_from_nodes("via", &[&entry, &exit]).unwrap();
+    let generation = OutboundRuntimeRegistry::build(&[via.clone(), entry, exit]).unwrap();
+    let runtime = generation.get(&via.id).unwrap();
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    assert!(registry.has_shared_source_for(&runtime));
+    let a: SocketAddr = "192.0.2.2:80".parse().unwrap();
+    let b: SocketAddr = "[2001:db8::1]:123".parse().unwrap();
+    let transport = registry
+        .prepare_shared_source(
+            runtime,
+            a,
+            None,
+            STEP,
+            false,
+            SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    let admitted = AtomicBool::new(false);
+    let err = transport
+        .send_to_checked(a, None, b"cancel", Some(&admitted), &|| false)
+        .await
+        .unwrap_err();
+    assert_eq!(io_packet_rejection(&err), Some(PacketRejection::Cancelled));
+    assert!(!admitted.load(Ordering::Acquire));
+    assert!(transport.atomic_datagrams().is_none());
+    let oversize = vec![0; transport.max_payload_size() as usize + 1];
+    let err = transport.send_packet(&oversize).await.unwrap_err();
+    assert_eq!(
+        io_packet_rejection(&err),
+        Some(PacketRejection::InvalidSize)
+    );
+    let outer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
+    let inner = Peer2022::new(METHODS_2022[0].0);
+    let mut buf = vec![0; 65536];
+    let mut association = None;
+    for (id, target) in [(0, a), (1, b)] {
+        transport
+            .send_to_checked(target, None, b"payload", Some(&admitted), &|| true)
+            .await
+            .unwrap();
+        assert!(admitted.swap(false, Ordering::AcqRel));
+        let (n, client) = tokio::time::timeout(STEP, socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = outer.open(&buf[..n]);
+        let packet = inner.open(raw.strip_prefix(wire_addr(relay).as_slice()).unwrap());
+        assert_eq!(
+            packet.rest,
+            [wire_addr(target).as_slice(), b"payload"].concat()
+        );
+        let pair = (client, packet.session_id);
+        assert_eq!(*association.get_or_insert(pair), pair);
+        let reply = inner.seal(packet.session_id, 42, id, &wire_addr(target), b"reply");
+        let wrong: SocketAddr = "192.0.2.9:9000".parse().unwrap();
+        let spoof = inner.seal(packet.session_id, 42, id, &wire_addr(target), b"wrong peer");
+        for (source, frame) in [
+            (wrong, spoof.as_slice()),
+            (relay, &b"bad"[..]),
+            (relay, &reply),
+        ] {
+            socket
+                .send_to(
+                    &outer.seal(&[wire_addr(source).as_slice(), frame].concat()),
+                    client,
+                )
+                .await
+                .unwrap();
+        }
+        let (n, from) = tokio::time::timeout(STEP, transport.recv_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, target);
+        assert_eq!(&buf[..n], b"reply");
+        socket
+            .send_to(
+                &outer.seal(&[wire_addr(relay).as_slice(), &reply].concat()),
+                client,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "rprx")]
+#[test]
+fn chained_ss_udp_vision_group_and_configured_chain_agree() {
+    use crate::alive::{IpVersion, ProbeDomain};
+    use crate::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
+    use honk_config::group::Group;
+    for (options, expected) in [
+        ("udp=1", true),
+        ("udp=0", false),
+        ("mux=xray&concurrency=-1&xudpProxyUDP443=reject", false),
+    ] {
+        let entry = Node::from_share_link(&format!("vless://00000000-0000-4000-8000-000000000001@127.0.0.1:8443?security=tls&flow=xtls-rprx-vision&{options}#entry")).unwrap();
+        let exit = exit_node("exit.invalid", 443);
+        let via = Node::chain_from_nodes("via", &[&entry, &exit]).unwrap();
+        let group = Group {
+            name: "route".into(),
+            nodes: vec![entry.id],
+            exit: Some(exit.name.clone()),
+            ..Default::default()
+        };
+        let nodes = [entry, exit, via];
+        let generation = OutboundRuntimeRegistry::build(&nodes).unwrap();
+        let manager = GroupManager::new(&[group], &nodes);
+        let udp = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Udp,
+            ProbeDomain::DataUdp,
+            IpVersion::V4,
+        );
+        assert_eq!(generation.udp_capable(&nodes[2]), expected, "{options}");
+        let plan = manager.selection_plan_for_target("route", &udp);
+        assert_eq!(!plan.entries.is_empty(), expected, "{options}");
+        if expected {
+            let route = plan.entries[0].route.as_ref().unwrap();
+            assert!(generation.route_runtime(route).unwrap().udp_capable());
+        }
+    }
+}
