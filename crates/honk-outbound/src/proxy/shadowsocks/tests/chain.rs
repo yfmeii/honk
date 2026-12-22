@@ -249,9 +249,9 @@ async fn chained_ss_udp_keeps_size_refusals_local_and_charges_xudp_faults_to_the
     let io = cool::connect_single_xudp(Box::new(client), peer, None, [0; 8])
         .await
         .unwrap();
-    let transport = SsExit::new(&exit_node("192.0.2.1", 9000), peer, None, target, None)
-        .unwrap()
-        .attach(super::super::chain::Entry::Xudp(io));
+    let hops = [exit_node("192.0.2.3", 8000), exit_node("192.0.2.1", 9000)]
+        .map(|node| crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap());
+    let transport = SsExit::new(&hops, target, None).unwrap().attach(io, 0);
     let limit = transport.max_payload_size() as usize;
     assert_eq!(limit, cool::MAX_SINGLE_XUDP_PACKET_SIZE - 50);
     let admitted = AtomicBool::new(false);
@@ -301,5 +301,79 @@ fn chained_ss_udp_requires_stock_handlers_for_both_hops() {
         assert!(generation.udp_capable(&via));
         assert!(!registry.has_shared_source_for(&generation.get(&via.id).unwrap()));
         assert!(registry.udp_probe_target(&generation, &via).is_err());
+    }
+}
+
+#[tokio::test]
+async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
+    let (socket, entry) = entry().await;
+    let peers: [SocketAddr; 3] =
+        ["192.0.2.1:8081", "192.0.2.2:8082", "192.0.2.3:8083"].map(|s| s.parse().unwrap());
+    let mut nodes = vec![entry];
+    for addr in peers {
+        let mut node = legacy_node(addr, LEGACY_METHODS[0]);
+        node.name = addr.to_string();
+        node.host = addr.ip().to_string();
+        node.address = addr.to_string();
+        node.id = node.derive_id();
+        nodes.push(node);
+    }
+    let via = Node::chain_from_nodes("via", &nodes.iter().collect::<Vec<_>>()).unwrap();
+    nodes.push(via.clone());
+    let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    assert!(generation.udp_capable(&via));
+    assert!(registry.has_shared_source_for(&generation.get(&via.id).unwrap()));
+    let target: SocketAddr = "192.0.2.9:80".parse().unwrap();
+    let prepared = registry
+        .dial_udp_transport_speculative(generation, via.id, target, None, STEP)
+        .await
+        .unwrap();
+    let io = prepared.commit().await.unwrap();
+    let transport = io.multi_target().unwrap();
+    let overhead = 16 + 16 + 7;
+    assert_eq!(transport.max_payload_size() as usize, 65507 - 4 * overhead);
+    let oversized = vec![0; transport.max_payload_size() as usize + 1];
+    let err = transport.send_packet(&oversized).await.unwrap_err();
+    assert_eq!(
+        io_packet_rejection(&err),
+        Some(PacketRejection::InvalidSize)
+    );
+    let peer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
+    let mut buf = vec![0; 65536];
+    for dest in [target, "[2001:db8::8]:123".parse().unwrap()] {
+        transport
+            .send_to_checked(dest, None, b"request", None, &|| true)
+            .await
+            .unwrap();
+        let (n, client) = tokio::time::timeout(STEP, socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut body = buf[..n].to_vec();
+        for addr in peers.into_iter().chain([dest]) {
+            body = peer
+                .open(&body)
+                .strip_prefix(wire_addr(addr).as_slice())
+                .unwrap()
+                .to_vec();
+        }
+        assert_eq!(body, b"request");
+        for bad in [Some(0), Some(1), Some(2), None] {
+            let data = if bad.is_some() { b"wrong" } else { b"reply" };
+            let mut reply = peer.seal(&[wire_addr(dest).as_slice(), data].concat());
+            for (index, mut addr) in peers.into_iter().enumerate().rev() {
+                if bad == Some(index) {
+                    addr.set_port(9999);
+                }
+                reply = peer.seal(&[wire_addr(addr), reply].concat());
+            }
+            socket.send_to(&reply, client).await.unwrap();
+        }
+        let (n, from) = tokio::time::timeout(STEP, transport.recv_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((from, &buf[..n]), (dest, b"reply".as_slice()));
     }
 }

@@ -1,30 +1,9 @@
-//! An SS exit sends one sealed datagram to its server through the entry's UDP association.
+//! Consecutive Shadowsocks hops share a UDP association to the first server.
 use super::*;
-use crate::proxy::{
-    HopIoFailure, PacketRejection, PreparedUdpTransport, RegisteredProtocol, SourceSendReadiness,
-};
+use crate::proxy::{HopIoFailure, PacketPrefix, PacketRejection, SourceSendReadiness};
 use crate::runtime::NodeRuntime;
-use std::time::Duration;
 
-// Native sends can be polled from scratch until the socket accepts a datagram.
-// XUDP must retain its pending writer command across polls.
-pub(super) enum Entry {
-    Native(Arc<dyn PacketTransport>),
-    #[cfg(feature = "rprx")]
-    Xudp(Arc<crate::proxy::vless::cool::VlessXudpTransport>),
-}
-
-impl Entry {
-    fn transport(&self) -> &dyn PacketTransport {
-        match self {
-            Self::Native(io) => io.as_ref(),
-            #[cfg(feature = "rprx")]
-            Self::Xudp(io) => io.as_ref(),
-        }
-    }
-}
-
-pub(in crate::proxy) struct SsExit {
+struct Layer {
     crypto: SsUdpCrypto,
     peer: SocketAddr,
     name: Option<Box<str>>,
@@ -34,8 +13,8 @@ pub(in crate::proxy) struct SsExit {
     ports: addr::ReplyPorts,
 }
 
-impl SsExit {
-    pub(in crate::proxy) fn new(
+impl Layer {
+    fn new(
         node: &Node,
         peer: SocketAddr,
         name: Option<&str>,
@@ -50,49 +29,6 @@ impl SsExit {
             domain: domain.map(Into::into),
             socks: addr::encode_address(target, domain)?,
             ports: Default::default(),
-        })
-    }
-
-    pub(in crate::proxy) async fn prepare(
-        self,
-        handler: &RegisteredProtocol,
-        entry: &Arc<NodeRuntime>,
-        timeout: Duration,
-    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        let name = self.name.as_deref();
-        match handler {
-            RegisteredProtocol::Socks5 | RegisteredProtocol::Shadowsocks => {
-                let io = handler
-                    .dial_udp_transport_runtime(entry.clone(), self.peer, name, timeout)
-                    .await?;
-                anyhow::ensure!(
-                    io.multi_target()
-                        .is_some_and(|t| t.atomic_datagrams().is_some()),
-                    "SS UDP entry lacks atomic addressed sends"
-                );
-                Ok(PreparedUdpTransport::ready(self.attach(Entry::Native(io))))
-            }
-            #[cfg(feature = "rprx")]
-            RegisteredProtocol::VLess(handler) => {
-                let (stream, preparation) =
-                    handler.prepare_retained_mux_carrier(entry, timeout).await?;
-                let io =
-                    crate::proxy::vless::cool::connect_single_xudp(stream, self.peer, name, [0; 8])
-                        .await?;
-                Ok(PreparedUdpTransport::new(async move {
-                    preparation.commit()?;
-                    Ok(self.attach(Entry::Xudp(io)))
-                }))
-            }
-            _ => Err(PacketRejection::Policy.into()),
-        }
-    }
-
-    pub(super) fn attach(self, carrier: Entry) -> Arc<dyn MultiTargetTransport> {
-        Arc::new(Chained {
-            exit: self,
-            carrier,
-            scratch: Default::default(),
         })
     }
 
@@ -134,26 +70,110 @@ impl SsExit {
     }
 }
 
+pub(in crate::proxy) struct SsExit {
+    // Wire order, starting at the server reached by the carrier.
+    layers: Box<[Layer]>,
+}
+
+impl SsExit {
+    pub(in crate::proxy) fn new(
+        hops: &[Arc<NodeRuntime>],
+        target: SocketAddr,
+        domain: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut layers = Vec::with_capacity(hops.len() - 1);
+        let (mut next, mut next_name) = (target, domain);
+        for pair in hops.windows(2).rev() {
+            let node = &pair[1].node;
+            let (peer, name) = PacketPrefix::peer(node.host(), node.port, pair[0].node.protocol())?;
+            layers.push(Layer::new(node, peer, name, next, next_name)?);
+            (next, next_name) = (peer, name);
+        }
+        layers.reverse();
+        Ok(Self {
+            layers: layers.into_boxed_slice(),
+        })
+    }
+
+    pub(in crate::proxy) fn server(&self) -> (SocketAddr, Option<&str>) {
+        let first = &self.layers[0];
+        (first.peer, first.name.as_deref())
+    }
+
+    fn terminal(&self) -> &Layer {
+        self.layers.last().expect("SS exit has a terminal server")
+    }
+
+    pub(in crate::proxy) fn attach(
+        self,
+        carrier: Arc<dyn PacketTransport>,
+        index: usize,
+    ) -> Arc<dyn MultiTargetTransport> {
+        Arc::new(Chained {
+            exit: self,
+            carrier,
+            index,
+            scratch: Default::default(),
+        })
+    }
+
+    fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Vec<u8>> {
+        let (last, relays) = self.layers.split_last().unwrap();
+        let mut wire = last.seal(send, limit)?;
+        for relay in relays.iter().rev() {
+            wire = relay.seal(
+                PacketSend {
+                    destination: None,
+                    data: &wire,
+                    ..send
+                },
+                limit,
+            )?;
+        }
+        Ok(wire)
+    }
+
+    fn open(
+        &self,
+        mut from: SocketAddr,
+        wire: &mut [u8],
+    ) -> Option<(std::ops::Range<usize>, SocketAddr)> {
+        let mut body = 0..wire.len();
+        for layer in &self.layers {
+            let (range, peer) = layer.open(from, &mut wire[body.clone()])?;
+            body = body.start + range.start..body.start + range.end;
+            from = peer;
+        }
+        Some((body, from))
+    }
+}
+
 struct Chained {
     exit: SsExit,
-    carrier: Entry,
+    carrier: Arc<dyn PacketTransport>,
+    index: usize,
     scratch: tokio::sync::Mutex<Option<Box<[u8]>>>,
 }
 
 impl fmt::Debug for Chained {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChainedSsUdp")
-            .field("target", &self.exit.target)
+            .field("target", &self.exit.terminal().target)
             .finish()
     }
 }
 
 impl Chained {
-    fn entry(&self) -> &dyn MultiTargetTransport {
-        self.carrier
-            .transport()
-            .multi_target()
-            .expect("addressed SS carrier")
+    fn entry(&self) -> Option<&dyn MultiTargetTransport> {
+        self.carrier.multi_target()
+    }
+
+    fn atomic(&self) -> bool {
+        // QUIC can fragment one packet across multiple writer polls.
+        self.carrier.quic_path().is_none()
+            && self
+                .entry()
+                .is_some_and(|io| io.atomic_datagrams().is_some())
     }
 }
 
@@ -162,23 +182,28 @@ impl PacketTransport for Chained {
         Some(self)
     }
     fn relay_addr(&self) -> SocketAddr {
-        self.exit.target
+        self.exit.terminal().target
     }
     fn allows_full_cone_replies(&self) -> bool {
         true
     }
     fn max_payload_size(&self) -> u16 {
-        (self.carrier.transport().max_payload_size() as usize)
-            .saturating_sub(self.exit.crypto.overhead() + self.exit.socks.len()) as u16
+        (self.carrier.max_payload_size() as usize).saturating_sub(
+            self.exit
+                .layers
+                .iter()
+                .map(|l| l.crypto.overhead() + l.socks.len())
+                .sum(),
+        ) as u16
     }
     fn size_rejection_is_packet_local(&self) -> bool {
         true
     }
     fn send_timeout_is_congestion(&self) -> bool {
-        self.carrier.transport().send_timeout_is_congestion()
+        self.carrier.send_timeout_is_congestion()
     }
     fn receive_backlog(&self) -> bool {
-        self.carrier.transport().receive_backlog()
+        self.carrier.receive_backlog()
     }
 
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
@@ -187,38 +212,37 @@ impl PacketTransport for Chained {
         }
         let wire = match self
             .exit
-            .seal(send, self.carrier.transport().max_payload_size() as usize)
+            .seal(send, self.carrier.max_payload_size() as usize)
         {
             Ok(wire) => wire,
             Err(error) => return SendUdpFuture::stateful(std::future::ready(Err(error))),
         };
-        match &self.carrier {
-            Entry::Native(io) => SendUdpFuture::stateful(std::future::poll_fn(move |cx| {
-                std::pin::pin!(io.start_send(PacketSend {
-                    destination: Some((self.exit.peer, self.exit.name.as_deref())),
+        let destination = self.entry().map(|_| self.exit.server());
+        if self.atomic() {
+            return SendUdpFuture::stateful(std::future::poll_fn(move |cx| {
+                std::pin::pin!(self.carrier.start_send(PacketSend {
+                    destination,
                     data: &wire,
                     ..send
                 }))
                 .poll(cx)
-                .map_err(|e| HopIoFailure::io(0, e, true))
-            })),
-            #[cfg(feature = "rprx")]
-            Entry::Xudp(io) => {
-                let current = send.current.unwrap_or(&|| true);
-                let admitted = send.admitted;
-                SendUdpFuture::stateful(async move {
-                    io.send_to_checked(
-                        self.exit.peer,
-                        self.exit.name.as_deref(),
-                        &wire,
-                        admitted,
-                        current,
-                    )
-                    .await
-                    .map_err(|e| HopIoFailure::io(0, e, true))
-                })
-            }
+                .map_err(|e| HopIoFailure::io(self.index, e, true))
+            }));
         }
+        // A pending frame owns its writer command until completion or cancellation.
+        SendUdpFuture::stateful(async move {
+            Box::pin(self.carrier.start_send(PacketSend {
+                destination,
+                data: &wire,
+                ..send
+            }))
+            .await
+            .map_err(|e| HopIoFailure::io(self.index, e, true))
+        })
+    }
+
+    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
+        self.carrier.quic_path()
     }
 
     fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
@@ -237,13 +261,15 @@ impl PacketTransport for Chained {
                 (out, None)
             };
             loop {
-                // The full-size native read and XUDP queue poll leave no partial
-                // datagram in the receive future on Pending.
-                let (n, from) = std::future::poll_fn(|cx| {
-                    std::pin::pin!(self.carrier.transport().recv_packet(wire)).poll(cx)
-                })
-                .await
-                .map_err(|e| HopIoFailure::io(0, e, true))?;
+                let (n, from) = if self.atomic() {
+                    std::future::poll_fn(|cx| {
+                        std::pin::pin!(self.carrier.recv_packet(wire)).poll(cx)
+                    })
+                    .await
+                } else {
+                    Box::pin(self.carrier.recv_packet(wire)).await
+                }
+                .map_err(|e| HopIoFailure::io(self.index, e, true))?;
                 let Some((range, peer)) = self.exit.open(from, &mut wire[..n]) else {
                     continue;
                 };
@@ -264,21 +290,34 @@ impl PacketTransport for Chained {
 
 impl MultiTargetTransport for Chained {
     fn enable_dialed_domain_reply_ports(&self) {
-        self.exit.ports.enable();
+        self.exit.terminal().ports.enable();
     }
     fn is_interruption(&self, error: &io::Error) -> bool {
-        self.entry().is_interruption(error)
+        self.entry().map_or_else(
+            || crate::proxy::is_frame_interrupted(error),
+            |io| io.is_interruption(error),
+        )
     }
     fn reuse_attachment(&self) -> Option<Option<SocketAddr>> {
-        self.entry().reuse_attachment()
+        self.entry().map_or(Some(None), |io| io.reuse_attachment())
     }
     fn budget_exhausted(&self) -> bool {
-        self.entry().budget_exhausted()
+        self.entry().is_some_and(|io| io.budget_exhausted())
     }
     fn send_usable(&self) -> SourceSendReadiness<'_> {
-        self.entry().send_usable()
+        self.entry().map_or_else(
+            || {
+                futures_util::future::Either::Left(std::future::ready(
+                    !self.carrier.fixed_frame_stream_torn(),
+                ))
+            },
+            |io| io.send_usable(),
+        )
     }
     fn frame_stream_torn(&self) -> bool {
-        self.entry().frame_stream_torn()
+        self.entry().map_or_else(
+            || self.carrier.fixed_frame_stream_torn(),
+            |io| io.frame_stream_torn(),
+        )
     }
 }

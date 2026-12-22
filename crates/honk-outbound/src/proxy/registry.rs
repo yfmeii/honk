@@ -486,12 +486,13 @@ impl ProxyRegistry {
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let prepared = self
-            .prepare_udp_route(
+            .prepare_route_transport(
                 generation.clone(),
                 route,
                 target,
                 target_domain,
                 connect_timeout,
+                false,
             )
             .await?;
         let transport = prepared.commit().await?;
@@ -510,6 +511,26 @@ impl ProxyRegistry {
         target_domain: Option<&str>,
         connect_timeout: Duration,
     ) -> anyhow::Result<PreparedUdpTransport> {
+        self.prepare_route_transport(
+            generation,
+            route,
+            target,
+            target_domain,
+            connect_timeout,
+            true,
+        )
+        .await
+    }
+
+    async fn prepare_route_transport(
+        &self,
+        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+        route: &honk_config::route::Route,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+        speculative: bool,
+    ) -> anyhow::Result<PreparedUdpTransport> {
         if generation.is_shutdown() {
             anyhow::bail!("outbound runtime generation is shut down");
         }
@@ -523,7 +544,8 @@ impl ProxyRegistry {
             &runtime,
             target,
             target_domain,
-            connect_timeout
+            connect_timeout,
+            speculative
         ));
         let result = generation
             .scope_dials(crate::runtime::scope_owner(None, dial))

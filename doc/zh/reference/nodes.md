@@ -152,7 +152,7 @@ node {
 
 ### `quic_mtu`
 
-省略 `mtu` 时，直连 QUIC socket 的发送初值为 1252 字节，接收通告上限为 65527 字节（Hysteria2 Salamander 混淆时为 65519）。显式 `mtu`（1200–65527）同时限制发送初值和接收通告；Salamander 为 8 字节盐值预留空间，两者均不超过 65519。扁平结构化 `quic_mtu` 接受任意 `u16`，但只有直连 socket 会在建立连接时限制到该范围（Salamander 不超过 65519）。路径 MTU 发现可能限制实际发送大小。经由数据报载体时，收发均采用原始配置预算（省略时为 1252）与载体上限中的较小值，再扣除过滤器开销；结果低于 1200 字节时直接拒绝，不会提高到下限。
+省略 `mtu` 时，直连 QUIC socket 的发送初值为 1252 字节，接收通告上限为 65527 字节（Hysteria2 Salamander 混淆时为 65519）。显式 `mtu`（1200–65527）同时限制发送初值和接收通告；Salamander 为 8 字节盐值预留空间，两者均不超过 65519。扁平结构化 `quic_mtu` 接受任意 `u16`，但只有直连 socket 会在建立连接时限制到该范围（Salamander 不超过 65519）。路径 MTU 发现可能限制实际发送大小。经由数据报载体时，显式配置的上限对收发都生效。省略时，链内的 QUIC 跳默认发送上限为 1252 字节，接收上限为 65527 字节。其他数据报载体默认双向均为 1252 字节。两个方向都受载体上限约束，并扣除过滤器开销。任一方向不足 1200 字节时拒绝连接。
 
 `quic_disable_mtu_discovery` 只控制探测，不改变接收上限或 GSO 启用条件。
 Hysteria2 的新旧扁平字段必须一致。为真时写出两个字段；为假时省略新字段，旧字段在 JSON/YAML 中保留 `null`，在 TOML 中省略。
@@ -931,9 +931,10 @@ honk 按常规方式解析入口服务器。流式后续跳的服务器域名交
 
 ### 选择、连接池与健康
 
-- 仅经流的多跳 UDP 保留对入口和后续各跳的原有限制。数据报跳必须使用前一跳实际提供的 UDP 载体；固定目的地载体不支持跳频。
+- 纯流链以 Trojan、VMess UoT v2 或原生 VLESS 作为 UDP 出口时，入口也必须满足后续流式跳点的要求。数据报跳必须使用前一跳实际提供的 UDP 载体；固定目的地载体不支持跳频。
 - UDP 出口可用允许 UDP 的 Trojan、允许 UDP 的 VMess UoT v2、关闭多路复用且编码为 `auto` 或 `native` 的 VLESS、Hysteria2、TUIC 或 Juicity。
-- 双跳路径还支持 Shadowsocks AEAD 和 Shadowsocks 2022 出口。入口可用 SOCKS5、Shadowsocks，或对 Shadowsocks 服务端口使用独立 XUDP 会话的 VLESS（含自动编码的 Vision）。未固定 IP 的出口域名由入口解析。UDP 数据报经 Shadowsocks 封装后必须符合入口的包长限制。
+- 两至四跳的配置链和组出口路由可在末尾连续使用 Shadowsocks AEAD 或 Shadowsocks 2022。例如，`SOCKS5 → Trojan → SS → SS2022` 由 Trojan 向第一个 SS 服务器发送 UDP。全为 SS 的链由入口发送 UDP。
+- 承载 UDP 的一跳可以是兼容的 Trojan、VMess UoT v2、原生 VLESS 或 QUIC 节点。物理入口还可以使用 SOCKS5、Shadowsocks、VLESS UoT v2 或独立 XUDP 会话的 VLESS（含 Vision）。该跳必须允许访问下一台 SS 服务器的端口。流隧道内的 SOCKS5 无法提供 UDP。每个未固定 IP 的服务器域名由前一跳解析。包含所有封装和填充的数据报必须符合载体的包长限制。不兼容的路径不会跳过节点或回退到直连。
 - VLESS 隧道出口即使配置为 `auto`，也对所有获准的端口使用原生 UDP。每条流使用独立传输，只接受来自该流目的对端的回复。
 - 配置链使用符合条件的 Shadowsocks、Trojan 或 VMess UoT v2 出口时，同一链运行时内、同一回复地址模式下，同一客户端源的多个目的地可以共用一个关联和接收器。由组出口组成的多跳路由为每条流使用独立传输。折叠成单个节点的路由使用该节点的常规 UDP 传输。
 - 链不预热。物理入口可复用其 session；后置 QUIC 连接只在同代相同有序前缀上复用。

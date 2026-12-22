@@ -175,7 +175,7 @@ is not interchangeable with missing UDP support.
 | `tuic` | TUIC v5 QUIC stream | QUIC datagrams or uni-stream fallback |
 | `juicity` | Juicity QUIC stream | One length-framed QUIC bi stream per client source, carrying every destination |
 | `wireguard` | Inner TCP flow in a userspace WireGuard tunnel | One inner UDP socket per client source, addressing every allowed destination |
-| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through Shadowsocks (two hops), Trojan, VMess UoT v2, native VLESS or QUIC. Configured Shadowsocks, Trojan and VMess UoT v2 exits support shared sources |
+| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through Shadowsocks (two to four hops), Trojan, VMess UoT v2, native VLESS or QUIC. Configured Shadowsocks, Trojan and VMess UoT v2 exits support shared sources |
 
 Shadowsocks (legacy AEAD and 2022) serves every destination of a client source
 from one `MultiTargetTransport`: one marked socket connected to the server and
@@ -1285,7 +1285,9 @@ admission limits, pinned entry address, logical dial start and progress, and
 absolute deadline. A REALITY entry performs its ordinary retry inside
 `dial_runtime`.
 
-A two-hop Shadowsocks UDP exit seals each packet for the final destination and sends it to the Shadowsocks server through SOCKS5, Shadowsocks or single-session VLESS XUDP. The entry policy applies to the server port. A numeric or pinned server requires a matching reply address and port. For a name resolved by the entry, the port must match. The exit authenticates the inner reply before reporting its source. Configured chains can share this association within a client source. Group routes open one association per flow.
+A chain of two to four hops can end in one or more Shadowsocks servers. `descriptor::udp_carrier_index` locates the last proxy before these servers, or the physical entry for an all-Shadowsocks path. This carrier sends UDP to the first server in the suffix and applies its port policy there. Each packet is sealed from the exit back toward the carrier. Each layer addresses the next server, leaving unpinned names for the preceding hop to resolve. All layers including padding must fit the carrier.
+
+Replies are opened in wire order. Each server port must match, as must the address of a numeric or pinned server. Only a reply authenticated at every layer supplies an application source. Configured chains can share an association within a client source. Group routes open one association per flow.
 
 For UDP, a stream exit frames packets over the last stream; a QUIC exit opens its protocol's UDP association on the captured prefix connection.
 The framing handler checks the requested UDP port and uses its existing reply
@@ -1293,7 +1295,7 @@ validation. Eligible tunneled VLESS uses native framing even with `auto`.
 
 `descriptor::carries_udp(UdpPath)` checks `Own(node)` for a node or one-hop
 collapse and `Tunneled { exit }` for terminal framing in a multi-hop path.
-On a stream-only UDP path, even the entry must meet the later-stream requirements. Each adjacent pair must provide the next hop's required carrier, and the bound handlers must be executable.
+On an all-stream path ending in Trojan, VMess UoT v2 or native VLESS, the entry must meet the later-stream requirements. Each adjacent pair must provide the next hop's required carrier, and the bound handlers must be executable.
 Configured chains with Trojan or eligible VMess UoT v2 exits expose the `tunneled_shared` slot. Their installed
 source association owns one receiver and its original path admission, while
 endpoint views settle per-flow Score. Multi-hop group routes and tunneled VLESS

@@ -610,3 +610,47 @@ async fn paused_session_keeps_512_replies_without_drops() {
         .unwrap();
     testutil::check_paused_session(&*transport, &transport.rx, &transport.state.path_health).await;
 }
+
+#[tokio::test]
+async fn chained_ss_udp_reuses_the_committed_quic_entry() {
+    use crate::proxy::{ProxyRegistry, SharedSourceContext};
+    let addr = start_server(TEST_PASSWORD).await;
+    let mut front = test_node(addr.port(), TEST_PASSWORD);
+    front.id = front.derive_id();
+    let exit = Node::from_share_link("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#exit").unwrap();
+    let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
+    let id = via.id;
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&[via, front, exit]).unwrap());
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let target = "192.0.2.1:53".parse().unwrap();
+    let timeout = Duration::from_secs(5);
+    let flow = registry
+        .dial_udp_transport_runtime(generation.clone(), id, target, None, timeout)
+        .await
+        .unwrap();
+    let source = registry
+        .prepare_shared_source(
+            generation.get(&id).unwrap(),
+            target,
+            None,
+            timeout,
+            false,
+            SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert!(std::ptr::eq(
+        flow.quic_path().unwrap().0,
+        source.quic_path().unwrap().0
+    ));
+    generation.shutdown().await;
+}

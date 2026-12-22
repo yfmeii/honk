@@ -1211,17 +1211,19 @@ fn udp_plan(manager: &GroupManager, group: &str) -> Vec<(String, Option<Vec<Stri
 }
 
 #[test]
-fn chained_ss_udp_accepts_one_entry_but_not_a_third_hop() {
+fn chained_ss_udp_follows_the_tcp_hops_through_nested_groups() {
     let inner = exit_group("inner", vec![nid("a")], "near");
+    let mut middle = exit_group("middle", vec![], "via");
+    middle.groups = vec!["inner".into()];
     let mut outer = exit_group("outer", vec![], "far");
-    outer.groups = vec!["inner".into()];
-    let manager = GroupManager::new(&[outer, inner], &nodes(&["a", "near", "far"]));
-    assert_eq!(udp_plan(&manager, "inner"), [routed("a", &["a", "near"])]);
-    assert!(udp_plan(&manager, "outer").is_empty());
-    assert_eq!(
-        tcp_plan(&manager, "outer"),
-        [routed("a", &["a", "near", "far"])]
-    );
+    outer.groups = vec!["middle".into()];
+    let names = ["a", "near", "via", "far"];
+    let manager = GroupManager::new(&[outer, middle, inner], &nodes(&names));
+    for (group, count) in [("inner", 2), ("middle", 3), ("outer", 4)] {
+        let plan = udp_plan(&manager, group);
+        assert_eq!(plan, [routed("a", &names[..count])]);
+        assert_eq!(plan, tcp_plan(&manager, group));
+    }
 }
 
 #[test]

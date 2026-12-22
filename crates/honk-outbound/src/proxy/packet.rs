@@ -218,6 +218,10 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
         None
     }
+    /// A fixed-target carrier may lose framing if a write is cancelled mid-packet.
+    fn fixed_frame_stream_torn(&self) -> bool {
+        false
+    }
     /// Maximum application datagram the carrier can accept for its relay target.
     fn max_payload_size(&self) -> u16 {
         65_507
